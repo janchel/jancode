@@ -496,6 +496,7 @@ async fn handle_client(
                 model,
                 provider,
                 label,
+                cwd,
             } => {
                 handle_swarm_spawn(
                     &w,
@@ -508,6 +509,7 @@ async fn handle_client(
                     model.as_deref(),
                     provider.as_deref(),
                     label.as_deref(),
+                    cwd,
                 )
                 .await?;
             }
@@ -2475,34 +2477,32 @@ async fn handle_swarm_spawn(
     model_override: Option<&str>,
     provider_override: Option<&str>,
     label: Option<&str>,
+    client_cwd: Option<String>,
 ) -> Result<()> {
     let cfg = crate::config::load()?;
     let new_id = crate::protocol::new_message_id();
     let session_id = format!("agent-{}", new_id);
 
-    // Inherit the parent's workspace: the daemon's own cwd is whatever
-    // directory it was first launched from (or the service's
-    // WorkingDirectory), which is wrong for an agent spawned from another
-    // project.
-    let working_dir = match &parent_session_id {
+    // Resolve the agent's workspace: prefer the parent session's recorded
+    // directory, then the cwd the client sent (needed when /spawn is used
+    // before the first chat message creates the session), then the daemon's
+    // own cwd as a last resort.
+    let parent_dir = match &parent_session_id {
         Some(parent_id) => {
-            let parent_dir = {
-                let map = sessions.read().await;
-                map.get(parent_id).map(|s| s.working_dir.clone())
-            };
-            match parent_dir {
-                Some(d) if !d.is_empty() => d,
-                _ => std::env::current_dir()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            }
+            let map = sessions.read().await;
+            map.get(parent_id).map(|s| s.working_dir.clone())
         }
-        None => std::env::current_dir()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string(),
+        None => None,
     };
+    let working_dir = parent_dir
+        .filter(|d| !d.is_empty())
+        .or_else(|| client_cwd.filter(|d| !d.is_empty()))
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
 
     {
         let mut map = sessions.write().await;

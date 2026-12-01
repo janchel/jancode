@@ -742,6 +742,7 @@ pub async fn handle_swarm(sub: crate::SwarmCommands) -> Result<()> {
             model,
             provider: None,
             label,
+            cwd: None,
         },
         crate::SwarmCommands::List => Request::SwarmList {
             id: crate::protocol::new_message_id(),
@@ -1145,6 +1146,10 @@ pub async fn connect() -> Result<()> {
                 continue;
             }
             let req_id = crate::protocol::new_message_id();
+            let spawn_cwd = std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
             let req = Request::SwarmSpawn {
                 id: req_id,
                 // The chat you're typing in is the parent by default, so reports
@@ -1154,6 +1159,9 @@ pub async fn connect() -> Result<()> {
                 model,
                 provider: None,
                 label: label.clone(),
+                // Ensure the agent works in the directory connect was started
+                // from, even before the first chat message creates the session.
+                cwd: Some(spawn_cwd),
             };
             let data = serde_json::to_string(&req)?;
             w.write_all(data.as_bytes()).await?;

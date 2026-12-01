@@ -89,6 +89,10 @@ pub enum Request {
         #[serde(default)]
         provider: Option<String>,
         label: Option<String>,
+        /// Client working directory, used when the parent session isn't known to
+        /// the daemon yet (e.g. /spawn before the first chat message).
+        #[serde(default)]
+        cwd: Option<String>,
     },
     /// Direct message to another session. Delivered as a soft interrupt that
     /// is injected into the target agent's current turn (or queued if idle).
