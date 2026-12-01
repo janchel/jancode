@@ -154,6 +154,13 @@ In interactive mode, use these commands:
   discovery tools (`list_dir`, `glob`, `read`, `agentgrep`, `bash`) and
   instructed to explore the working directory itself rather than asking the
   user for file paths.
+- `/spawn <prompt> [--label <name>] [--model <name>]` — Spawn a headless
+  agent **from this chat**: the current session is the parent automatically, so
+  you never type a session id. Prints `spawned agent <id> (<label>) — status:
+  running`, shows a `[report] from agent-…` here when it finishes, and the agent
+  inherits this chat’s working directory.
+- `/swarm` — List swarm members and their status in-chat (same as
+  `jancode swarm list`).
 - `/session` — List saved sessions for the current folder with numbers
   (`[1]`, `[2]`, ...), including model, message count, and last-updated time.
 - `/session <number>` — Print one session's **full** message history (roles,
@@ -674,6 +681,21 @@ jancode connect
 Keep that chat open — it is your swarm "hub". Spawn child agents from a
 **separate terminal**. Each `swarm spawn` returns immediately; the agent runs
 headless inside the daemon and reports back to its parent's chat when done.
+
+**Prefer spawning from the chat itself:** `/spawn` uses the current chat as the
+parent automatically, so there's no session id to copy:
+
+```text
+LongCat-2.5-Preview> /spawn Check nginx and the OS version, then write report.txt --label ops
+spawned agent agent-1795... (ops) — status: running
+you'll see a [report] here when it finishes; /swarm shows status, /session <n> shows logs
+
+[report] from agent-1795...: Agent agent-1795... completed: ...
+```
+
+`/swarm` lists member status in-chat; `/session <n>` / `/export <n>` read an
+agent's full transcript. The CLI `jancode swarm spawn --parent <id>` remains for
+shell scripting.
 
 ```bash
 # Terminal 2 (set SID to the id printed by your chat)

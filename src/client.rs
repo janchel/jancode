@@ -2,11 +2,12 @@ use crate::config::runtime_dir;
 use crate::protocol::{Event, Request};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::io::BufRead as _;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use tokio::io::{stdin, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::info;
 
 /// Left-gutter border for model responses (interactive readability). Rendered
@@ -863,6 +864,45 @@ fn notification_type_str(t: &crate::protocol::NotificationType) -> &'static str 
     }
 }
 
+/// Read one line from the background stdin dispatcher; `None` on EOF.
+async fn read_stdin_line(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> Result<Option<String>> {
+    Ok(rx.recv().await)
+}
+
+/// Print an out-of-band event received while the chat is idle (agent reports,
+/// DMs, compaction notices, errors) without disturbing the prompt.
+fn handle_idle_event(ev: &Event) {
+    match ev {
+        Event::Notification {
+            id: _,
+            from_session,
+            notification_type,
+            message,
+        } => {
+            let from = from_session.as_deref().unwrap_or("system");
+            println!(
+                "[{}] from {}: {}",
+                notification_type_str(notification_type),
+                from,
+                message
+            );
+        }
+        Event::Compacted {
+            id: _,
+            removed,
+            kept,
+        } => {
+            println!("compacted: removed {} messages, kept {}", removed, kept);
+        }
+        Event::Error { id: _, message } => {
+            eprintln!("error: {}", message);
+        }
+        _ => {}
+    }
+}
+
 /// Connect to the daemon, auto-spawning it if it is not already running.
 /// Mirrors jancode's lazy shared-server model: `run` and `connect` start a
 /// detached background daemon on first use instead of failing with
@@ -995,26 +1035,58 @@ pub async fn connect() -> Result<()> {
     // daemon reports it succeeded, so we only ever show changes that landed.
     let mut pending_diffs: HashMap<String, Vec<Snapshot>> = HashMap::new();
 
-    // Async stdin reader for non-blocking input
-    let mut stdin = BufReader::new(stdin());
+    // Background stdin dispatcher: a blocking reader feeds lines over a channel
+    // so the idle prompt can also receive socket events (agent reports, DMs)
+    // without waiting for the next message. All input consumers read from here.
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::task::spawn_blocking(move || {
+        let mut stdin = std::io::BufReader::new(std::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if stdin_tx.send(line.clone()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
 
     loop {
         let prompt_label = current_model.as_deref().unwrap_or(&default_model);
         print!("{}> ", prompt_label);
         std::io::stdout().flush()?;
-        let mut raw_input = String::new();
+        let raw_input: String;
         // If a retry was queued (after a provider/model switch following a
         // failed turn), send it without waiting for new input.
         if let Some(rp) = &retry_prompt {
             raw_input = rp.clone();
             retry_prompt = None;
         } else {
-            let n = stdin.read_line(&mut raw_input).await?;
-            if n == 0 {
-                // EOF (Ctrl+D): quit the chat cleanly instead of looping forever.
+            let next = tokio::select! {
+                line = stdin_rx.recv() => line,
+                socket_line = lines.next_line() => {
+                    match socket_line {
+                        Ok(Some(l)) => {
+                            if let Ok(ev) = serde_json::from_str::<Event>(&l) {
+                                handle_idle_event(&ev);
+                            }
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+            };
+            let Some(line) = next else {
+                // EOF (Ctrl+D) or socket closed: quit the chat cleanly.
                 println!();
                 break;
-            }
+            };
+            raw_input = line;
         }
         let mut input = raw_input.trim().to_string();
         if input.is_empty() {
@@ -1044,6 +1116,127 @@ pub async fn connect() -> Result<()> {
                 "plan mode: {} (read-only tools run; mutating operations are denied)",
                 if plan_mode { "ON" } else { "off" }
             );
+            continue;
+        }
+        if input == "/spawn" || input.starts_with("/spawn ") {
+            let rest = input.strip_prefix("/spawn").unwrap_or("").trim();
+            let mut label: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut prompt_parts: Vec<String> = Vec::new();
+            let mut tokens = rest.split_whitespace().peekable();
+            while let Some(tok) = tokens.next() {
+                match tok {
+                    "--label" | "-l" => {
+                        if let Some(v) = tokens.next() {
+                            label = Some(v.to_string());
+                        }
+                    }
+                    "--model" | "-m" => {
+                        if let Some(v) = tokens.next() {
+                            model = Some(v.to_string());
+                        }
+                    }
+                    _ => prompt_parts.push(tok.to_string()),
+                }
+            }
+            let prompt = prompt_parts.join(" ");
+            if prompt.is_empty() {
+                println!("usage: /spawn <prompt> [--label <name>] [--model <name>]");
+                continue;
+            }
+            let req_id = crate::protocol::new_message_id();
+            let req = Request::SwarmSpawn {
+                id: req_id,
+                // The chat you're typing in is the parent by default, so reports
+                // come back here without needing a session id.
+                parent_session_id: session_id.clone(),
+                initial_message: prompt,
+                model,
+                provider: None,
+                label: label.clone(),
+            };
+            let data = serde_json::to_string(&req)?;
+            w.write_all(data.as_bytes()).await?;
+            w.write_all(b"\n").await?;
+            w.flush().await?;
+
+            let mut spawned: Option<(String, Option<String>)> = None;
+            let mut spawn_error: Option<String> = None;
+            loop {
+                let line = match lines.next_line().await? {
+                    Some(l) => l,
+                    None => break,
+                };
+                if let Ok(ev) = serde_json::from_str::<Event>(&line) {
+                    match &ev {
+                        Event::Spawned {
+                            id,
+                            new_session_id,
+                            label: lbl,
+                        } if *id == req_id => {
+                            spawned = Some((new_session_id.clone(), lbl.clone()));
+                            break;
+                        }
+                        Event::Error { id, message } if *id == Some(req_id) => {
+                            spawn_error = Some(message.clone());
+                            break;
+                        }
+                        _ => handle_idle_event(&ev),
+                    }
+                }
+            }
+            if let Some((agent_id, lbl)) = spawned {
+                println!(
+                    "spawned agent {} ({}) — status: running",
+                    agent_id,
+                    lbl.as_deref().unwrap_or("(no label)")
+                );
+                println!(
+                    "you'll see a [report] here when it finishes; /swarm shows status, /session <n> shows logs"
+                );
+            } else if let Some(e) = spawn_error {
+                println!("spawn failed: {}", e);
+            }
+            continue;
+        }
+        if input == "/swarm" {
+            let req_id = crate::protocol::new_message_id();
+            let req = Request::SwarmList { id: req_id };
+            let data = serde_json::to_string(&req)?;
+            w.write_all(data.as_bytes()).await?;
+            w.write_all(b"\n").await?;
+            w.flush().await?;
+            loop {
+                let line = match lines.next_line().await? {
+                    Some(l) => l,
+                    None => break,
+                };
+                if let Ok(ev) = serde_json::from_str::<Event>(&line) {
+                    match &ev {
+                        Event::MemberList { id, members } if *id == req_id => {
+                            println!("swarm members ({}):", members.len());
+                            for m in members {
+                                let detail = m.detail.as_deref().unwrap_or("");
+                                println!(
+                                    "  {} [{}] label={:?} headless={} parent={:?}{}",
+                                    m.session_id,
+                                    m.status,
+                                    m.label,
+                                    m.is_headless,
+                                    m.parent_session_id,
+                                    if detail.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" detail={}", detail)
+                                    }
+                                );
+                            }
+                            break;
+                        }
+                        _ => handle_idle_event(&ev),
+                    }
+                }
+            }
             continue;
         }
         if input == "/tools" || input.starts_with("/tools ") {
@@ -1201,7 +1394,9 @@ pub async fn connect() -> Result<()> {
                 print!("select model number: ");
                 std::io::stdout().flush()?;
                 let mut pick = String::new();
-                stdin.read_line(&mut pick).await?;
+                if let Some(l) = read_stdin_line(&mut stdin_rx).await? {
+                    pick = l;
+                }
                 match pick.trim().parse::<usize>() {
                     Ok(0) => {
                         current_model = None;
@@ -1232,7 +1427,9 @@ pub async fn connect() -> Result<()> {
                                 eprint!("retry last prompt with new model? [y/N] ");
                                 std::io::stdout().flush()?;
                                 let mut ans = String::new();
-                                let _ = stdin.read_line(&mut ans).await;
+                                if let Some(l) = read_stdin_line(&mut stdin_rx).await? {
+                                    ans = l;
+                                }
                                 if matches!(ans.trim().to_lowercase().as_str(), "y" | "yes") {
                                     retry_prompt = Some(lp.clone());
                                     last_turn_failed = false;
@@ -1263,7 +1460,9 @@ pub async fn connect() -> Result<()> {
                     eprint!("retry last prompt with new model? [y/N] ");
                     std::io::stdout().flush()?;
                     let mut ans = String::new();
-                    let _ = stdin.read_line(&mut ans).await;
+                    if let Some(l) = read_stdin_line(&mut stdin_rx).await? {
+                        ans = l;
+                    }
                     if matches!(ans.trim().to_lowercase().as_str(), "y" | "yes") {
                         retry_prompt = Some(lp.clone());
                         last_turn_failed = false;
@@ -1328,7 +1527,9 @@ pub async fn connect() -> Result<()> {
                             eprint!("retry last prompt with new provider? [y/N] ");
                             std::io::stdout().flush()?;
                             let mut ans = String::new();
-                            let _ = stdin.read_line(&mut ans).await;
+                            if let Some(l) = read_stdin_line(&mut stdin_rx).await? {
+                                ans = l;
+                            }
                             if matches!(ans.trim().to_lowercase().as_str(), "y" | "yes") {
                                 retry_prompt = Some(lp.clone());
                                 last_turn_failed = false;
@@ -1680,7 +1881,7 @@ pub async fn connect() -> Result<()> {
             continue;
         }
         if input == "/help" {
-            println!("Available commands: /quit, /exit, /q (quit), /plan (toggle plan mode: read-only, mutations denied), /image <path> (attach image(s) to the next message), /tools (toggle tool calling), /model (list models and switch), /provider (list/switch providers), /diff (show modified lines via git diff), /mcp (list MCP servers / send with MCP tools), /mcp_tools (list tools exposed by MCP servers), /mcp_status (MCP server connection status), /mcp_reconnect (reload config + reconnect MCP servers), /session [number] (list sessions, or show one session's messages), /resume <number>, /export [number] [path] (write a session as Markdown), /search <text> (find matches across sessions), /compact (summarize older messages), /memory (list memories), /forget <number>, /help (Ctrl+C cancels the running request; Ctrl+D quits)");
+            println!("Available commands: /quit, /exit, /q (quit), /spawn <prompt> [--label n] [--model m] (spawn a headless agent; reports come here), /swarm (list agent status), /plan (toggle plan mode: read-only, mutations denied), /image <path> (attach image(s) to the next message), /tools (toggle tool calling), /model (list models and switch), /provider (list/switch providers), /diff (show modified lines via git diff), /mcp (list MCP servers / send with MCP tools), /mcp_tools (list tools exposed by MCP servers), /mcp_status (MCP server connection status), /mcp_reconnect (reload config + reconnect MCP servers), /session [number] (list sessions, or show one session's messages), /resume <number>, /export [number] [path] (write a session as Markdown), /search <text> (find matches across sessions), /compact (summarize older messages), /memory (list memories), /forget <number>, /help (Ctrl+C cancels the running request; Ctrl+D quits)");
             continue;
         }
         // Drain any queued Ctrl+C first so a stray keypress while idle can't
@@ -1838,7 +2039,7 @@ pub async fn connect() -> Result<()> {
                             eprint!("allow? [y/N] ");
                             std::io::stdout().flush()?;
                             let mut ans = String::new();
-                            let _ = stdin.read_line(&mut ans).await;
+                            if let Some(l) = read_stdin_line(&mut stdin_rx).await? { ans = l; }
                             let approved = matches!(ans.trim().to_lowercase().as_str(), "y" | "yes");
                             let resp = Request::ApprovalResponse {
                                 id,
