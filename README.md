@@ -697,6 +697,18 @@ you'll see a [report] here when it finishes; /swarm shows status, /session <n> s
 agent's full transcript. The CLI `jancode swarm spawn --parent <id>` remains for
 shell scripting.
 
+If an agent finishes with a question, the report is marked `[question]` and the
+question is injected into your chat’s context so the parent model is aware of it:
+
+```text
+[question] from agent-1795…: Agent … completed: … Want me to open a PR?
+    the agent is waiting for your input — /resume it, or: jancode swarm dm --to agent-1795… "…"
+```
+
+The parent session’s next turn sees `[agent … is waiting for your input] …`, so
+it can answer directly; you can also `/resume <n>` the agent or DM it with
+`jancode swarm dm --to <id> "…"`.
+
 ```bash
 # Terminal 2 (set SID to the id printed by your chat)
 SID=connect-...

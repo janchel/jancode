@@ -860,6 +860,7 @@ fn notification_type_str(t: &crate::protocol::NotificationType) -> &'static str 
         crate::protocol::NotificationType::Dm => "DM",
         crate::protocol::NotificationType::Broadcast => "broadcast",
         crate::protocol::NotificationType::CompletionReport => "report",
+        crate::protocol::NotificationType::AgentQuestion => "question",
         crate::protocol::NotificationType::Lifecycle => "lifecycle",
         crate::protocol::NotificationType::Stopped => "stopped",
     }
@@ -889,6 +890,15 @@ fn handle_idle_event(ev: &Event) {
                 from,
                 message
             );
+            if matches!(
+                notification_type,
+                crate::protocol::NotificationType::AgentQuestion
+            ) {
+                println!(
+                    "    the agent is waiting for your input — /resume it, or: jancode swarm dm --to {} \"…\"",
+                    from
+                );
+            }
         }
         Event::Compacted {
             id: _,
@@ -2081,6 +2091,15 @@ pub async fn connect() -> Result<()> {
                                 from,
                                 message
                             );
+                            if matches!(
+                                notification_type,
+                                crate::protocol::NotificationType::AgentQuestion
+                            ) {
+                                eprintln!(
+                                    "    the agent is waiting for your input — /resume it, or: jancode swarm dm --to {} \"…\"",
+                                    from
+                                );
+                            }
                             resp_at_line_start = true;
                         }
                         Event::Done { id: _ } => {

@@ -961,6 +961,34 @@ fn estimate_messages_tokens(messages: &[Message]) -> u64 {
         .sum()
 }
 
+/// Heuristic: does the agent's final message end with a question / request for
+/// the user? Used to mark a completion as "waiting for input".
+fn ends_with_question(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.ends_with('?') {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    const PHRASES: &[&str] = &[
+        "want me to",
+        "should i",
+        "shall i",
+        "do you want",
+        "would you like",
+        "can you confirm",
+        "please confirm",
+        "let me know",
+        "what would you like",
+        "how would you like",
+        "awaiting your",
+        "waiting for your",
+    ];
+    PHRASES.iter().any(|p| lower.contains(p))
+}
+
 /// Summarize the older part of a session with the provider and return a new
 /// message list: a `[compacted context]` user message plus the kept tail.
 async fn compact_messages(
@@ -2581,16 +2609,33 @@ async fn handle_swarm_spawn(
             task_provider.as_deref(),
         )
         .await;
-        let (status, report) = match result {
-            Ok(text) if text.starts_with("ERROR: ") => (
+        let (status, report, question) = match result {
+            Ok(text) => {
+                let q = ends_with_question(&text);
+                if text.starts_with("ERROR: ") {
+                    (
+                        "failed",
+                        format!("Agent {} failed: {}", task_session_id, text),
+                        false,
+                    )
+                } else {
+                    (
+                        "completed",
+                        format!("Agent {} completed: {}", task_session_id, text),
+                        q,
+                    )
+                }
+            }
+            Err(e) => (
                 "failed",
-                format!("Agent {} failed: {}", task_session_id, text),
+                format!("Agent {} failed: {}", task_session_id, e),
+                false,
             ),
-            Ok(text) => (
-                "completed",
-                format!("Agent {} completed: {}", task_session_id, text),
-            ),
-            Err(e) => ("failed", format!("Agent {} failed: {}", task_session_id, e)),
+        };
+        let notification_type = if question {
+            crate::protocol::NotificationType::AgentQuestion
+        } else {
+            crate::protocol::NotificationType::CompletionReport
         };
         {
             let mut sw = task_swarm.write().await;
@@ -2601,6 +2646,33 @@ async fn handle_swarm_spawn(
             sw.tasks.remove(&task_session_id);
         }
         if let Some(parent_id) = &task_parent {
+            // Make the parent session's own model aware that the agent is
+            // waiting for input (persisted, so it survives a restart).
+            if question {
+                let snapshot = {
+                    let mut map = task_sessions.write().await;
+                    match map.get_mut(parent_id) {
+                        Some(entry) => {
+                            entry.messages.push(Message {
+                                role: "user".to_string(),
+                                content: format!(
+                                    "[agent {} is waiting for your input] {}",
+                                    task_session_id, report
+                                ),
+                                timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                                tool_calls: None,
+                                tool_call_id: None,
+                            });
+                            entry.updated_at_ms = chrono::Utc::now().timestamp_millis();
+                            Some(entry.clone())
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(snap) = snapshot {
+                    let _ = crate::storage::save_session(&snap).await;
+                }
+            }
             // Queue only if the parent is offline; a connected client gets the
             // live notification below.
             queue_interrupt_offline(
@@ -2609,7 +2681,7 @@ async fn handle_swarm_spawn(
                 parent_id,
                 Interrupt {
                     from_session: Some(task_session_id.clone()),
-                    notification_type: crate::protocol::NotificationType::CompletionReport,
+                    notification_type: notification_type.clone(),
                     message: report.clone(),
                 },
             )
@@ -2618,7 +2690,7 @@ async fn handle_swarm_spawn(
                 &task_clients,
                 parent_id,
                 Some(&task_session_id),
-                crate::protocol::NotificationType::CompletionReport,
+                notification_type,
                 report,
             )
             .await;
@@ -3211,6 +3283,17 @@ mod tests {
             &sec
         ));
         assert!(!policy_allows("read", &serde_json::json!({}), &sec));
+    }
+
+    #[test]
+    fn question_detection() {
+        assert!(ends_with_question("Want me to proceed?"));
+        assert!(ends_with_question("Should I continue"));
+        assert!(ends_with_question(
+            "The report is written. Let me know if you want changes."
+        ));
+        assert!(!ends_with_question("All done, report written."));
+        assert!(!ends_with_question(""));
     }
 
     #[test]

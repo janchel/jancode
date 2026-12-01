@@ -240,6 +240,9 @@ pub enum NotificationType {
     /// A spawn-completion report forwarded from a child agent back to its
     /// parent (jancode's `report_back_to_session_id` policy).
     CompletionReport,
+    /// A child agent finished with a question and is waiting for the parent's
+    /// input.
+    AgentQuestion,
     /// A lifecycle event (started / stopped / crashed).
     Lifecycle,
     /// A session was stopped / removed from the swarm.
